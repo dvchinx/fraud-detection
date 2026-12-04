@@ -9,8 +9,8 @@ A portfolio project aimed at **Backend + AI** roles. The goal is to show more th
 ```mermaid
 flowchart LR
     Client([Client]) -->|"POST /transactions<br/>202 Accepted"| API["Spring Boot API"]
-    API -->|"status: PENDING"| PG[("PostgreSQL")]
-    API -->|"TransactionCreatedEvent"| K{{"Kafka<br/>topic: transactions"}}
+    API -->|"status: PENDING<br/>+ outbox row (same tx)"| PG[("PostgreSQL")]
+    PG -->|"outbox relay"| K{{"Kafka<br/>topic: transactions"}}
     K --> W["Consumer<br/>rule engine"]
     W -->|"velocity checks"| R[("Redis")]
     W -->|"POST /score"| ML["ML Service (FastAPI)<br/>LogisticRegression + SHAP"]
@@ -32,9 +32,11 @@ sequenceDiagram
     participant ML as ML Service
 
     C->>API: POST /transactions (JWT)
-    API->>DB: INSERT status=PENDING
+    API->>DB: INSERT status=PENDING + outbox row (one transaction)
     API-->>C: 202 Accepted
-    API->>K: TransactionCreatedEvent (post-commit)
+    API->>DB: relay locks unpublished outbox rows
+    API->>K: TransactionCreatedMessage (waits for broker ack)
+    API->>DB: mark outbox row as published
     K->>W: consume
     W->>R: user velocity check
     W->>DB: user's previous transaction (geo)
@@ -47,16 +49,29 @@ sequenceDiagram
 
 1. `POST /transactions` with a valid JWT. The request is validated and the owning user is looked up.
 2. The transaction is persisted right away with `status: PENDING` and the API responds **`202 Accepted`**, so ingestion is decoupled from evaluation.
-3. After the commit, an event is published to the `transactions` Kafka topic.
+3. In the same database transaction, an event is written to an **outbox** table. A background relay publishes it to the `transactions` Kafka topic and marks it as published only once the broker acknowledges it (see [Delivery guarantees](#delivery-guarantees)).
 4. A separate **consumer** reads the event and evaluates the transaction against the rule engine: `HighAmountRule`, `VelocityRule`, `GeoMismatchRule` and `MlScoringRule` (which asks the ML service for a risk score). It updates `status`, `reason` and the structured explanation in Postgres. No decision is silent, approvals included.
 5. The client calls `GET /transactions/{id}` to see the final result once it has been processed.
+
+## Delivery guarantees
+
+Saving the transaction and publishing to Kafka are two different systems, so they cannot share one commit. If the API published to Kafka right after the database commit, a crash, a redeploy or a broker outage at that moment would leave the transaction `PENDING` forever with nothing to pick it up again.
+
+The API uses the **transactional outbox** pattern instead:
+
+- `POST /transactions` inserts the `PENDING` transaction and a row in `transaction_outbox` **in the same database transaction**. Either both exist or neither does.
+- `TransactionOutboxRelay` runs every `outbox.relay.poll-interval-ms` (200 ms by default). It locks a batch of unpublished rows with `FOR UPDATE SKIP LOCKED`, so several API instances can run it at once without sending the same row twice, sends the batch to Kafka and **waits for the broker ack** before setting `published_at`.
+- A failed or timed-out send leaves the row unpublished, increments `attempts`, stores `last_error`, and is retried on the next pass. If the process dies at any point, the next instance to start finds the row still unpublished.
+- Delivery is **at-least-once**: an event can occasionally reach Kafka twice (for example, the broker acks but the database update fails). That is harmless because `TransactionFraudConsumer` ignores transactions that are no longer `PENDING`.
+
+The cost is up to one poll interval of extra decision latency, which `outbox.relay.poll-interval-ms` controls.
 
 ## Tech stack
 
 - **Backend:** Java 21 + Spring Boot 4.1 (Web, Data JPA, Security, Validation, Data Redis)
 - **Database:** PostgreSQL, with versioned migrations via Flyway
 - **Cache:** Redis (velocity checks for the rule engine)
-- **Messaging:** Kafka, `transactions` topic, decoupling ingestion from rule engine evaluation
+- **Messaging:** Kafka, `transactions` topic, decoupling ingestion from rule engine evaluation; events go through a transactional outbox so none are lost between the database commit and the publish
 - **Authentication:** custom JWT (`jjwt`), BCrypt-hashed passwords
 - **Containers:** Docker + docker-compose for Postgres, Redis, Kafka, the ML service and (with the `full` profile) the API itself
 - **Testing:** JUnit 5 + Testcontainers (real Postgres, Redis and Kafka in integration tests)
@@ -76,7 +91,7 @@ Inside `backend/`, packages are organized by **domain** rather than by technical
 ```
 auth/          registration, login, JWT, Security configuration
 user/          user entity and its CRUD
-transaction/   transaction entity, DTOs, endpoints
+transaction/   transaction entity, DTOs, endpoints, transactional outbox + Kafka relay
 fraud/         rule engine (HighAmountRule, VelocityRule, GeoMismatchRule, MlScoringRule)
 metrics/       business metrics dashboard
 common/        centralized error handling (@ControllerAdvice)
@@ -120,7 +135,8 @@ Either way, the API is available at `http://localhost:8080` (open it in a browse
 
 Docker must be running: the tests start real Postgres, Redis and Kafka instances via Testcontainers (no mocks). The suite covers:
 
-- **End-to-end integration** of the asynchronous pipeline: ingestion → Kafka → rule engine → persisted decision (`TransactionControllerTest`).
+- **End-to-end integration** of the asynchronous pipeline: ingestion → outbox → Kafka → rule engine → persisted decision (`TransactionControllerTest`).
+- **Outbox recovery**: a `PENDING` transaction committed with its outbox row but never sent to Kafka, as after a crash, still gets evaluated (`TransactionOutboxIntegrationTest`); failed or throwing sends stay unpublished for retry (`TransactionOutboxRelayTest`).
 - **ML service happy path** against an HTTP stub, checking that the score and SHAP values are persisted and that the decision comes from the model (`MlScoringIntegrationTest`). The other tests run without the ML service, which exercises the *fail-open* behavior.
 - **Rule engine in isolation**, without a Spring context (`FraudEvaluationServiceTest`): severity precedence, the justification behind every decision, and per-rule traceability.
 - **Metrics dashboard**, including the false positive calculation over confirmed ground truth (`MetricsControllerTest`).

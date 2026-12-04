@@ -55,6 +55,9 @@ class TransactionControllerTest {
     @Autowired
     private PasswordEncoder passwordEncoder;
 
+    @Autowired
+    private TransactionOutboxRepository outboxRepository;
+
     private String token;
     private UUID userId;
 
@@ -105,6 +108,9 @@ class TransactionControllerTest {
         org.junit.jupiter.api.Assertions.assertEquals("Ninguna regla activada", created.reason());
         org.junit.jupiter.api.Assertions.assertNotNull(created.decidedAt());
         org.junit.jupiter.api.Assertions.assertTrue(created.ruleOutcomes().isEmpty());
+
+        TransactionOutboxEvent outboxEvent = outboxRepository.findByTransactionId(created.id()).orElseThrow();
+        org.junit.jupiter.api.Assertions.assertNotNull(outboxEvent.getPublishedAt());
 
         mockMvc.perform(get("/transactions/" + created.id())
                         .header("Authorization", "Bearer " + token))
