@@ -3,7 +3,6 @@ package com.florez.backend.transaction;
 import com.florez.backend.common.exception.ResourceNotFoundException;
 import com.florez.backend.user.User;
 import com.florez.backend.user.UserRepository;
-import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -16,16 +15,16 @@ public class TransactionService {
 
     private final TransactionRepository transactionRepository;
     private final UserRepository userRepository;
-    private final ApplicationEventPublisher eventPublisher;
+    private final TransactionOutboxRepository outboxRepository;
 
     public TransactionService(
             TransactionRepository transactionRepository,
             UserRepository userRepository,
-            ApplicationEventPublisher eventPublisher
+            TransactionOutboxRepository outboxRepository
     ) {
         this.transactionRepository = transactionRepository;
         this.userRepository = userRepository;
-        this.eventPublisher = eventPublisher;
+        this.outboxRepository = outboxRepository;
     }
 
     @Transactional
@@ -41,7 +40,9 @@ public class TransactionService {
         transaction.setCountry(request.country());
 
         Transaction saved = transactionRepository.save(transaction);
-        eventPublisher.publishEvent(new TransactionCreatedEvent(saved.getId()));
+        // Mismo commit que la transaccion: si esto se guarda, el evento llegara a
+        // Kafka aunque el proceso muera justo despues (ver TransactionOutboxRelay).
+        outboxRepository.save(new TransactionOutboxEvent(saved.getId()));
 
         return TransactionResponse.from(saved);
     }
